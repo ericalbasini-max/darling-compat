@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LibreOffice (Darling)
+Comment=LibreOffice pour macOS exécuté sous Darling
+Exec=/usr/bin/libreoffice-darling %F
+Icon=libreoffice-startcenter
+Terminal=false
+Categories=Office;WordProcessor;Spreadsheet;Presentation;
+MimeType=application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.spreadsheet;application/vnd.oasis.opendocument.presentation;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/pdf;
+StartupNotify=true
+StartupWMClass=soffice
