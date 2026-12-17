@@ -1,8 +1,9 @@
 # Notes de modification
 
-Ce document décrit les problèmes rencontrés avec Darling et LibreOffice pour
-macOS sur Linux Mint 22.3 x86_64, l'analyse de leurs causes et les correctifs
-appliqués.
+Ce document décrit les problèmes rencontrés avec Darling sur Linux Mint 22.3
+x86_64, l'analyse de leurs causes et les correctifs **globaux** appliqués pour
+faire fonctionner des applications macOS (LibreOffice, VLC, VirtualBox, etc.).
+Le Darling patché est appelé **Darling Compat**.
 
 Environnement de référence :
 
@@ -10,6 +11,8 @@ Environnement de référence :
 - Darling nightly `20261216`, commit `c3c9276ce`, installé dans `/opt/darling`
 - LibreOffice 26.2.3.2 pour macOS x86_64 (commit
   `70e089b17412e4cb7773e41413306b17a2328c34`)
+- VLC 3.0.24 Intel x86_64
+- VirtualBox 6.1.16 pour macOS x86_64
 
 ## 1. SIGFPE au démarrage de `darlingserver` (horloge)
 
@@ -53,21 +56,76 @@ Empreintes SHA-256 :
 Fichiers : `src/clockpatch/fix.s`, `src/clockpatch/shellcode_fixed.bin`,
 `src/clockpatch/apply-clock-patch.py`. Le script vérifie l'opcode et la cible
 de `clock_init` ainsi que la vacuité du cavity ; il refuse de patcher une
-version incompatible du binaire.
+version incompatible du binaire. Le `postinst` du paquet `darling-compat`
+l'applique automatiquement.
 
 Vérification : après redémarrage de `darlingserver`, `ticks_per_sec =
-0x3b9aca00`, `soffice --version` renvoie `LibreOffice 26.2.3.2` avec le code de
-sortie 0.
+0x3b9aca00`, `sw_vers` renvoie macOS 26.4, `soffice --version` renvoie
+`LibreOffice 26.2.3.2` avec le code de sortie 0.
 
-## 2. Crash CoreText dans `CFNumberGetValue` (shim `lo-shim.m`)
+## 2. Symboles réseau manquants dans `SystemConfiguration` (VirtualBox, etc.)
 
 ### Symptôme
 
-Après avoir contourné le premier crash graphique
-(`-[NSWindow setDepthLimit:]`), LibreOffice plantait avec un `SIGSEGV` dans
-`_CFNumberGetValue` de CoreFoundation, avec `rdi = NULL`.
+Au lancement de `VBoxSVC` / `VBoxManage` (VirtualBox 6.1.16) :
+
+```
+dyld: Symbol not found: _SCNetworkInterfaceGetLocalizedDisplayName
+  Referenced from: .../VirtualBox.app/Contents/MacOS/VBoxSVC
+  Expected in: /System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration
+```
 
 ### Analyse
+
+Le framework `SystemConfiguration` de Darling ne fournit pas quatre symboles
+présents sur macOS et référencés par VirtualBox (et d'autres applications) :
+
+- `SCNetworkInterfaceGetLocalizedDisplayName`
+- `SCNetworkServiceGetName`
+- `SCNetworkSetCopyCurrent`
+- `SCNetworkSetCopyServices`
+
+### Correctif
+
+Le framework est remplacé par un **wrapper** (`src/sc-compat.c`, compilé en
+`SystemConfiguration.compat.dylib`) qui :
+
+- réexporte le framework d'origine via `LC_REEXPORT_DYLIB` ;
+- ajoute les quatre symboles manquants (nom localisé de l'interface réseau à
+  partir du nom BSD ou « Wi-Fi »/« Ethernet », nom de service, ensemble
+  courant, liste vide de services) ;
+- porte le même `LC_ID_DYLIB` que le framework pour que les binaires
+  continuent de le charger au même chemin.
+
+L'original est sauvegardé dans
+`/opt/darling/libexec/darling/usr/lib/darling/SystemConfiguration.original`,
+et une copie avec `LC_ID_DYLIB` patché en
+`/usr/lib/darling/SystemConfiguration.darling-orig` est utilisée pour le
+réexport. `src/apply-sc-compat.py` installe le wrapper de façon idempotente
+(sauvegarde, patch `LC_ID_DYLIB` de chaque tranche Mach-O universelle par
+script Python car `install_name_tool` échoue sur `LC_SEGMENT_SPLIT_INFO`) et
+sait restaurer l'original (`--restore`, appelé par le `prerm`).
+
+Si le framework installé diffère de la sauvegarde (par exemple après une mise
+à jour de Darling), le script refuse de l'écraser et demande de supprimer la
+sauvegarde pour réappliquer le correctif sur la nouvelle version.
+
+Le shim global n'a plus besoin de fournir ces symboles, et
+`DYLD_FORCE_FLAT_NAMESPACE=1` n'est plus nécessaire (il provoquait en outre un
+SIGSEGV du GUI VirtualBox).
+
+Vérification : `VBoxSVC` démarre sans shim et tourne, `VBoxManage list
+hostinfo`, `createvm`, `list vms`, `showvminfo`, `list systemproperties`
+renvoient 0.
+
+## 3. Shim global `libdarling-compat.dylib`
+
+Le shim `src/darling-compat.m` est compilé en `libdarling-compat.dylib`
+(`src/build-shim.sh`), installé dans `/usr/lib/darling-compat/` et injecté
+via `DYLD_INSERT_LIBRARIES` par les lanceurs `darling-compat` et
+`libreoffice-darling` (pas besoin de `DYLD_FORCE_FLAT_NAMESPACE`).
+
+### 3.1 CoreText : `CTFontDescriptorCopyAttribute`
 
 Dans `libvclplug_osxlo.dylib`, la fonction
 `DevFontFromCTFontDescriptor(__CTFontDescriptorImpl const*, bool)`
@@ -82,36 +140,39 @@ Or, dans le CoreText de Darling (`darling-cocotron`,
 `kCTFontFormatAttribute`, utilisé ensuite par LibreOffice (vérification du
 format de police).
 
-### Correctif
+Interposition `__DATA,__interpose` : si la valeur renvoyée est NULL et que
+l'attribut demandé est :
 
-Shim Objective-C `src/lo-shim.m` compilé en `libdarling-lo-compat.dylib` et
-injecté par `DYLD_INSERT_LIBRARIES` (l'interposition `__DATA,__interpose`
-fonctionne sous mldr) :
+- `kCTFontEnabledAttribute` → renvoie `kCFBooleanTrue` (les polices
+  installées sont considérées comme activées) ;
+- `kCTFontFormatAttribute` → renvoie un `CFNumber` entier valant `2`
+  (`kCTFontFormatOpenTypeTrueType`).
 
-1. Interposition de `CTFontDescriptorCopyAttribute` : si la valeur renvoyée
-   est NULL et que l'attribut demandé est :
-   - `kCTFontEnabledAttribute` → renvoie `kCFBooleanTrue` (les polices
-     installées sont considérées comme activées) ;
-   - `kCTFontFormatAttribute` → renvoie un `CFNumber` entier valant `2`
-     (`kCTFontFormatOpenTypeTrueType`).
-2. Catégorie `NSWindow (LOCompat)` fournissant `-setDepthLimit:` sans effet
-   (Cocotron ne l'implémente pas et lève une exception « unimplemented »).
+### 3.2 AppKit : `-[NSWindow setDepthLimit:]`
 
-Compilation (voir `src/build-shim.sh`) :
+Cocotron (AppKit de Darling) n'implémente pas `-setDepthLimit:` ; certaines
+applications l'appellent au démarrage de l'interface graphique et reçoivent
+une exception « unimplemented ». Le shim ajoute une catégorie
+`NSWindow (DarlingCompat)` fournissant `-setDepthLimit:` sans effet.
 
-```bash
-clang-18 -target x86_64-apple-macosx11.0 -fobjc-runtime=macosx-10.15 \
-  -fPIC -dynamiclib -nostdlib \
-  -Wl,-syslibroot,/opt/darling/libexec/darling \
-  -framework AppKit -framework CoreText -framework CoreFoundation \
-  -Wl,-undefined,dynamic_lookup -fuse-ld=lld \
-  -o libdarling-lo-compat.dylib src/lo-shim.m
-```
+### 3.3 Onyx2D : `-[O2Context_builtin_FT captureBitmapInRect:]`
 
-Le shim n'est chargé que par le lanceur `libreoffice-darling`, il n'affecte
-pas les autres applications Darling.
+`-[NSBitmapImageRep initWithFocusedViewRect:]` appelle
+`-captureBitmapInRect:` sur le contexte graphique ; la méthode abstraite de
+`O2Context` n'est pas implémentée pour `O2Context_builtin_FT`, ce qui lève une
+`NSException` et fait planter les applications Qt (VirtualBox GUI, etc.).
 
-## 3. Crash Skia/Metal dans l'interface graphique
+Le shim fournit la catégorie `O2Context_builtin_FT (DarlingCompat)` : elle
+crée l'image de la surface (`O2SurfaceCreateImage`), en extrait le rectangle
+(`CGImageCreateWithImageInRect`), encode en PNG via ImageIO
+(`CGImageDestinationCreateWithData` / `CGImageDestinationAddImage` /
+`CGImageDestinationFinalize`) et renvoie le `NSData` autoreleased.
+
+Vérifié avec un programme de test : rendu d'un rectangle rouge dans un
+`CGBitmapContext` puis `captureBitmapInRect:` → PNG valide de 88 octets
+(signature `89 50 4e 47`), code de sortie 0.
+
+## 4. Crash Skia/Metal dans l'interface graphique de LibreOffice
 
 ### Symptôme
 
@@ -127,18 +188,16 @@ le backend Metal (`MetalWindowContext_mac`). Sous Darling, Metal n'est pas
 opérationnel : la création du `GrDirectContext` Metal échoue et laisse un
 membre nul dans `fGlobalShared`, puis le nettoyage déréférence ce membre nul.
 
-La variable `SAL_DISABLESKIA` est explicitement ignorée sur macOS (message
-« macOS/win requires Skia, so ignoring SAL_DISABLESKIA » dans
-`SkiaHelper.cxx`). En revanche, `SAL_SKIA=raster` force le rendu logiciel
-Skia sans Metal.
+La variable `SAL_DISABLESKIA` est explicitement ignorée sur macOS. En revanche,
+`SAL_SKIA=raster` force le rendu logiciel Skia sans Metal.
 
 ### Correctif
 
-Le lanceur exporte `SAL_SKIA=raster` par défaut (l'utilisateur peut le
-surcharger). Résultat : le centre de démarrage et l'ouverture de documents
-ODT dans Writer fonctionnent en rendu logiciel.
+Le lanceur `libreoffice-darling` exporte `SAL_SKIA=raster` par défaut
+(l'utilisateur peut le surcharger). Le centre de démarrage et l'ouverture de
+documents ODT dans Writer fonctionnent en rendu logiciel.
 
-## 4. Application LibreOffice et lanceur
+## 5. Application LibreOffice et lanceurs
 
 - Le DMG officiel `LibreOffice_26.2.3_MacOS_x86-64.dmg` a été extrait pour
   obtenir `LibreOffice.app`. Deux liens symboliques internes ont été recréés :
@@ -147,36 +206,62 @@ ODT dans Writer fonctionnent en rendu logiciel.
 - L'application est empaquetée dans `/usr/lib/libreoffice-darling/LibreOffice.app`
   par le paquet `libreoffice-darling-app`. Le `postinst` crée le lien
   `/opt/darling/libexec/darling/Applications/LibreOffice.app` vers
-  `/Volumes/SystemRoot/usr/lib/libreoffice-darling/LibreOffice.app` pour la
-  rendre visible dans `/Applications` sous Darling.
-- Le lanceur `/usr/bin/libreoffice-darling` :
-  - force `SAL_SKIA=raster` et ajoute le shim à `DYLD_INSERT_LIBRARIES` ;
-  - traduit les chemins de fichiers Linux en `/Volumes/SystemRoot/...` pour
-    Darling (y compris les arguments séparés ou de la forme `--option=/chemin`) ;
-  - utilise `/usr/lib/libreoffice-darling/LibreOffice.app` s'il est présent,
-    sinon `/Applications/LibreOffice.app` sous Darling.
+  `/Volumes/SystemRoot/usr/lib/libreoffice-darling/LibreOffice.app`.
+- Le lanceur `/usr/bin/libreoffice-darling` force `SAL_SKIA=raster`, injecte
+  le shim global et traduit les chemins Linux en `/Volumes/SystemRoot/...`.
+- Le lanceur générique `/usr/bin/darling-compat` lance toute application `.app`
+  ou tout binaire macOS avec le shim global ; il lit `CFBundleExecutable` dans
+  `Info.plist`, traduit les chemins Linux (y compris `--option=/chemin`) et
+  propose un mode `darling-compat shell`.
 
-## 5. Vérifications effectuées
+## 6. Vérifications effectuées
+
+### LibreOffice 26.2.3.2
 
 - `libreoffice-darling --version` → `LibreOffice 26.2.3.2` (code 0).
-- Conversion headless ODT → PDF via
-  `libreoffice-darling --headless --convert-to pdf --outdir ... fichier.odt` :
-  PDF produit, code 0.
-- Lancement graphique : fenêtre du centre de démarrage entièrement rendue ;
-  ouverture d'un document ODT dans Writer, texte et mise en page affichés ;
-  fermeture de la boîte « Welcome to LibreOffice! » fonctionnelle.
-- Test avec des chemins contenant des espaces : OK.
+- Conversion headless ODT → PDF : PDF produit, code 0.
+- Interface graphique : centre de démarrage entièrement rendu, ouverture d'un
+  document ODT dans Writer, fermeture de la boîte « Welcome to LibreOffice! ».
+- Chemins contenant des espaces : OK.
 
-## 6. Limites et messages bénins
+### VLC 3.0.24 Intel x86_64
+
+- `--version`, chargement de 467 modules.
+- Interface graphique, lecture audio via la sortie `auhal`, lecture vidéo
+  MJPEG AVI, lecture audio headless, transcodage WAV → OGG Vorbis.
+- Preuves dans `/home/eric/Téléchargements/tests-darling-vlc/`
+  (`RESUME-TESTS.txt`, captures).
+
+### VirtualBox 6.1.16
+
+- `VBoxSVC` démarre sans shim et reste actif ; `VBoxManage list hostinfo`,
+  `createvm`, `list vms`, `showvminfo`, `list systemproperties` renvoient 0.
+- L'interface graphique Qt démarre (`selectorwindow.log`, Qt 5.6.3) mais
+  plante encore vers 7 s en SIGSEGV dans `_objc_msgSend` (CoreFoundation,
+  `+[__NSArrayI __new:::]`), sur un objet `NSArray` libéré/corrompu (isa
+  invalide). Ce plantage est indépendant du shim `captureBitmapInRect:` et
+  constitue une lacune résiduelle de Darling (AppKit/CoreFoundation).
+- Les kexts VirtualBox et l'exécution d'une VM ne sont pas pris en charge par
+  Darling.
+
+## 7. Limites et messages bénins
 
 - Messages au lancement : `-[NSBox displayRectIgnoringOpacity:inContext:]
   unimplemented`, `X11 selection: the owner of CLIPBOARD answered one target
   with the type of another`, `FreeType font face Noto Color Emoji is not
-  scalable`. Ils n'empêchent pas le fonctionnement.
+  scalable`, `PDF unimplemented: ... SMask not implemented`, `IOSurface: no
+  DMA-BUF for a GPU API`. Ils n'empêchent pas le fonctionnement.
 - Le correctif binaire de `darlingserver` dépend des offsets du nightly
   20261216 ; en cas de mise à jour de Darling, le script refusera de patcher
   un binaire différent.
-- Le rendu graphique est logiciel (pas de Metal).
-- Seules les fonctions testées (édition/affichage Writer, conversion PDF) ont
-  été validées ; les autres modules de LibreOffice n'ont pas été testés
-  exhaustivement.
+- Le wrapper `SystemConfiguration` est compilé pour x86_64 uniquement.
+- Le rendu graphique Metal/Skia n'est pas disponible (rendu logiciel pour
+  LibreOffice).
+- Après installation ou mise à jour du rootfs, redémarrer Darling
+  (`darling shutdown`) : l'overlay de `darlingserver` peut conserver
+  d'anciennes copies des fichiers remplacés.
+- Le shim `libdarling-compat.dylib` n'est injecté que par les lanceurs
+  `darling-compat`/`libreoffice-darling` ; un lancement direct via
+  `darling shell` sans `DYLD_INSERT_LIBRARIES` n'en bénéficie pas.
+- Seules les applications listées ont été testées ; les autres applications
+  macOS peuvent nécessiter des correctifs supplémentaires.

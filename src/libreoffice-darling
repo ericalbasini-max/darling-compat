@@ -2,7 +2,7 @@
 # Lance LibreOffice (version macOS) sous Darling avec les correctifs de compatibilité.
 #
 # - SAL_SKIA=raster : évite le backend Skia/Metal non pris en charge par Darling.
-# - DYLD_INSERT_LIBRARIES : shim CoreText/AppKit pour LibreOffice.
+# - DYLD_INSERT_LIBRARIES : shim global CoreText/AppKit/Onyx2D (paquet darling-compat).
 # - Les chemins de fichiers Linux sont traduits en /Volumes/SystemRoot/... pour Darling.
 set -euo pipefail
 
@@ -20,12 +20,12 @@ else
     APP="/Applications/LibreOffice.app/Contents/MacOS/soffice"
 fi
 
-if [ -f /usr/lib/darling-lo-compat/libdarling-lo-compat.dylib ]; then
-    SHIM="/Volumes/SystemRoot/usr/lib/darling-lo-compat/libdarling-lo-compat.dylib"
-elif [ -f "$HOME/.darling/usr/local/lib/libdarling-lo-compat.dylib" ]; then
-    SHIM="/Volumes/SystemRoot$HOME/.darling/usr/local/lib/libdarling-lo-compat.dylib"
+if [ -f /usr/lib/darling-compat/libdarling-compat.dylib ]; then
+    SHIM="/Volumes/SystemRoot/usr/lib/darling-compat/libdarling-compat.dylib"
+elif [ -f "$HOME/.darling/usr/local/lib/libdarling-compat.dylib" ]; then
+    SHIM="/Volumes/SystemRoot$HOME/.darling/usr/local/lib/libdarling-compat.dylib"
 else
-    SHIM="/usr/local/lib/libdarling-lo-compat.dylib"
+    SHIM="/usr/local/lib/libdarling-compat.dylib"
 fi
 
 # Traduit un chemin de fichiers Linux en chemin visible dans Darling.

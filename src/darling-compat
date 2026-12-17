@@ -1,0 +1,126 @@
+#!/bin/bash
+# Darling Compat : lance une application ou une commande macOS sous Darling
+# en injectant le shim de compatibilité global (CoreText/AppKit/Onyx2D).
+#
+# Usage :
+#   darling-compat /chemin/Application.app [arguments...]
+#   darling-compat /Applications/Application.app [arguments...]
+#   darling-compat /chemin/binaire [arguments...]
+#   darling-compat shell <commande...>   (environnement Darling avec le shim)
+#
+# Les chemins de fichiers Linux sont traduits en /Volumes/SystemRoot/... pour
+# Darling. Mettre DARLING_COMPAT_NO_SHIM=1 pour ne pas injecter le shim.
+set -euo pipefail
+
+if ! command -v darling >/dev/null 2>&1; then
+    echo "Erreur : la commande 'darling' est introuvable. Installez d'abord Darling." >&2
+    exit 1
+fi
+
+usage() {
+    cat <<'EOF'
+Usage : darling-compat <application.app | binaire> [arguments...]
+        darling-compat shell [arguments...]
+
+Lance une application ou une commande macOS sous Darling avec le shim de
+compatibilité global (CoreText/AppKit/Onyx2D) et traduit les chemins Linux
+en chemins visibles dans Darling.
+EOF
+}
+
+if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    usage
+    [ $# -eq 0 ] && exit 1 || exit 0
+fi
+
+# Shim de compatibilité (installé par le paquet darling-compat).
+SHIM=""
+if [ "${DARLING_COMPAT_NO_SHIM:-0}" != "1" ]; then
+    if [ -f /usr/lib/darling-compat/libdarling-compat.dylib ]; then
+        SHIM="/Volumes/SystemRoot/usr/lib/darling-compat/libdarling-compat.dylib"
+    elif [ -f "$HOME/.darling/usr/local/lib/libdarling-compat.dylib" ]; then
+        SHIM="/Volumes/SystemRoot$HOME/.darling/usr/local/lib/libdarling-compat.dylib"
+    fi
+    if [ -n "$SHIM" ]; then
+        case ":${DYLD_INSERT_LIBRARIES:-}:" in
+            *":$SHIM:"*) ;;
+            *)
+                if [ -n "${DYLD_INSERT_LIBRARIES:-}" ]; then
+                    export DYLD_INSERT_LIBRARIES="$SHIM:$DYLD_INSERT_LIBRARIES"
+                else
+                    export DYLD_INSERT_LIBRARIES="$SHIM"
+                fi
+                ;;
+        esac
+    fi
+fi
+export DISPLAY="${DISPLAY:-:0}"
+
+# Mode shell : passe les arguments tels quels à darling shell.
+if [ "$1" = "shell" ]; then
+    shift
+    exec darling shell "$@"
+fi
+
+# Traduit un chemin de fichiers Linux en chemin visible dans Darling.
+translate_path() {
+    local p="$1"
+    if [ -z "$p" ] || [ "${p#/Volumes/SystemRoot}" != "$p" ]; then
+        printf '%s' "$p"
+    elif [[ "$p" == /* ]]; then
+        if [ -e "$p" ] || [ -d "$(dirname "$p")" ]; then
+            printf '/Volumes/SystemRoot%s' "$p"
+        else
+            printf '%s' "$p"
+        fi
+    elif [ -e "$p" ]; then
+        printf '/Volumes/SystemRoot%s' "$(realpath -- "$p")"
+    else
+        printf '%s' "$p"
+    fi
+}
+
+first="$1"
+shift
+
+# Application .app : détermine l'exécutable à partir d'Info.plist.
+if [[ "$first" == *.app && -d "$first" ]]; then
+    app_path="$(realpath -- "$first")"
+    exe="$(python3 - "$app_path" <<'PY' 2>/dev/null || true
+import os, plistlib, sys
+try:
+    with open(os.path.join(sys.argv[1], 'Contents', 'Info.plist'), 'rb') as f:
+        print(plistlib.load(f).get('CFBundleExecutable', ''))
+except Exception:
+    pass
+PY
+)"
+    if [ -z "$exe" ]; then
+        echo "Erreur : impossible de trouver CFBundleExecutable dans $first/Contents/Info.plist" >&2
+        exit 1
+    fi
+    program="/Volumes/SystemRoot${app_path}/Contents/MacOS/${exe}"
+elif [[ "$first" == */* ]]; then
+    program="$(translate_path "$first")"
+else
+    # Commande du PATH Darling : on passe par darling shell.
+    program="$first"
+fi
+
+args=()
+for arg in "$@"; do
+    if [[ "$arg" == -*=/* ]]; then
+        key="${arg%%=*}"
+        val="${arg#*=}"
+        args+=("${key}=$(translate_path "$val")")
+    elif [[ "$arg" == -* ]]; then
+        args+=("$arg")
+    else
+        args+=("$(translate_path "$arg")")
+    fi
+done
+
+# darling shell transmet correctement les arguments séparés (espaces compris)
+# et accepte aussi bien les chemins /Volumes/SystemRoot/... que les commandes
+# du PATH Darling.
+exec darling shell "$program" "${args[@]}"

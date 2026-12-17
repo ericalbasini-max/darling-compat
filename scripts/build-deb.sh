@@ -1,67 +1,79 @@
 #!/bin/bash
-# Construit les paquets .deb darling-lo-compat et libreoffice-darling-app.
+# Construit les paquets .deb darling-compat et libreoffice-darling-app.
 #
 # Variables d'environnement utiles :
 #   LO_APP=/chemin/LibreOffice.app   application macOS à empaqueter
 #   MAINTAINER="Nom <email>"         mainteneur dans le champ control
-#   COMPAT_VERSION=1.0.0             version du paquet de correctifs
+#   COMPAT_VERSION=2.0.0             version du paquet de correctifs globaux
 #   LO_VERSION=26.2.3.2              version de LibreOffice
-#   REVISION=1                       révision Debian
+#   COMPAT_REVISION=1                révision Debian de darling-compat
+#   APP_REVISION=2                   révision Debian de libreoffice-darling-app
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="${DIST:-$ROOT/dist}"
 WORK="${WORK:-$ROOT/build/deb}"
-COMPAT_VERSION="${COMPAT_VERSION:-1.0.0}"
+COMPAT_VERSION="${COMPAT_VERSION:-2.0.0}"
 LO_VERSION="${LO_VERSION:-26.2.3.2}"
-REVISION="${REVISION:-1}"
+COMPAT_REVISION="${COMPAT_REVISION:-1}"
+APP_REVISION="${APP_REVISION:-2}"
 MAINTAINER="${MAINTAINER:-Eric <ericalbasini-max@users.noreply.github.com>}"
 LO_APP="${LO_APP:-/usr/lib/libreoffice-darling/LibreOffice.app}"
-SHIM="$ROOT/build/libdarling-lo-compat.dylib"
+SHIM="$ROOT/build/libdarling-compat.dylib"
+SC_WRAPPER="$ROOT/build/SystemConfiguration.compat.dylib"
 
 mkdir -p "$DIST" "$WORK"
 
-# 1. Construit le shim à partir des sources.
+# 1. Construit le shim global et le wrapper SystemConfiguration.
 bash "$ROOT/src/build-shim.sh" "$SHIM"
+bash "$ROOT/src/build-sc-wrapper.sh" "$SC_WRAPPER"
 
-# 2. Paquet darling-lo-compat (correctifs, lanceur, shim, documentation).
+# 2. Paquet darling-compat (correctifs globaux, lanceurs, shim, documentation).
 stage="$WORK/compat"
 rm -rf "$stage"
 install -d "$stage/DEBIAN" \
     "$stage/usr/bin" \
-    "$stage/usr/lib/darling-lo-compat" \
+    "$stage/usr/lib/darling-compat" \
     "$stage/usr/share/applications" \
-    "$stage/usr/share/doc/darling-lo-compat"
+    "$stage/usr/share/doc/darling-compat"
 
+install -m 755 "$ROOT/src/darling-compat" "$stage/usr/bin/darling-compat"
 install -m 755 "$ROOT/src/libreoffice-darling" "$stage/usr/bin/libreoffice-darling"
-install -m 644 "$SHIM" "$stage/usr/lib/darling-lo-compat/libdarling-lo-compat.dylib"
-install -m 755 "$ROOT/src/clockpatch/apply-clock-patch.py" "$stage/usr/lib/darling-lo-compat/apply-clock-patch.py"
-install -m 644 "$ROOT/src/clockpatch/fix.s" "$stage/usr/lib/darling-lo-compat/fix.s"
-install -m 644 "$ROOT/src/clockpatch/shellcode_fixed.bin" "$stage/usr/lib/darling-lo-compat/shellcode_fixed.bin"
-install -m 644 "$ROOT/src/lo-shim.m" "$stage/usr/lib/darling-lo-compat/lo-shim.m"
-install -m 755 "$ROOT/src/build-shim.sh" "$stage/usr/lib/darling-lo-compat/build-shim.sh"
+install -m 644 "$SHIM" "$stage/usr/lib/darling-compat/libdarling-compat.dylib"
+install -m 644 "$SC_WRAPPER" "$stage/usr/lib/darling-compat/SystemConfiguration.compat.dylib"
+install -m 755 "$ROOT/src/clockpatch/apply-clock-patch.py" "$stage/usr/lib/darling-compat/apply-clock-patch.py"
+install -m 644 "$ROOT/src/clockpatch/fix.s" "$stage/usr/lib/darling-compat/fix.s"
+install -m 644 "$ROOT/src/clockpatch/shellcode_fixed.bin" "$stage/usr/lib/darling-compat/shellcode_fixed.bin"
+install -m 755 "$ROOT/src/apply-sc-compat.py" "$stage/usr/lib/darling-compat/apply-sc-compat.py"
+install -m 644 "$ROOT/src/darling-compat.m" "$stage/usr/lib/darling-compat/darling-compat.m"
+install -m 644 "$ROOT/src/sc-compat.c" "$stage/usr/lib/darling-compat/sc-compat.c"
+install -m 755 "$ROOT/src/build-shim.sh" "$stage/usr/lib/darling-compat/build-shim.sh"
+install -m 755 "$ROOT/src/build-sc-wrapper.sh" "$stage/usr/lib/darling-compat/build-sc-wrapper.sh"
 install -m 644 "$ROOT/desktop/libreoffice-darling.desktop" "$stage/usr/share/applications/libreoffice-darling.desktop"
 
 for doc in README.md MODIFICATIONS.md CHANGELOG.md NOTICE.md; do
-    install -m 644 "$ROOT/$doc" "$stage/usr/share/doc/darling-lo-compat/$doc"
+    install -m 644 "$ROOT/$doc" "$stage/usr/share/doc/darling-compat/$doc"
 done
-install -m 644 "$ROOT/LICENSE" "$stage/usr/share/doc/darling-lo-compat/copyright"
+install -m 644 "$ROOT/LICENSE" "$stage/usr/share/doc/darling-compat/copyright"
 
 cat > "$stage/DEBIAN/control" <<EOF
-Package: darling-lo-compat
-Version: ${COMPAT_VERSION}-${REVISION}
+Package: darling-compat
+Version: ${COMPAT_VERSION}-${COMPAT_REVISION}
 Section: otherosfs
 Priority: optional
 Architecture: all
 Depends: bash, python3
+Conflicts: darling-lo-compat
+Replaces: darling-lo-compat
+Provides: darling-lo-compat
 Maintainer: ${MAINTAINER}
 Installed-Size: $(du -sk --exclude=DEBIAN "$stage" | cut -f1)
-Description: correctifs de compatibilité pour Darling et LibreOffice macOS
- Fournit un shim CoreText/AppKit, un correctif d'horloge pour
- darlingserver, le lanceur libreoffice-darling, une entrée de menu et la
- documentation des modifications. Nécessite une installation de Darling
- (nightly 20261216 testée) dans /opt/darling et l'application
- libreoffice-darling-app pour l'interface graphique.
+Description: correctifs globaux de compatibilité pour Darling (applications macOS)
+ Fournit les correctifs systeme pour Darling : patch d'horloge de
+ darlingserver, wrapper SystemConfiguration (symboles reseau manquants),
+ shim CoreText/AppKit/Onyx2D injectable dans les applications macOS,
+ lanceur generique darling-compat et lanceur libreoffice-darling. Necessite
+ une installation de Darling (nightly 20261216 testee) dans /opt/darling.
 EOF
 
 cat > "$stage/DEBIAN/postinst" <<'EOF'
@@ -69,10 +81,22 @@ cat > "$stage/DEBIAN/postinst" <<'EOF'
 set -e
 
 if [ -x /opt/darling/bin/darlingserver ]; then
-    python3 /usr/lib/darling-lo-compat/apply-clock-patch.py /opt/darling/bin/darlingserver || \
+    python3 /usr/lib/darling-compat/apply-clock-patch.py /opt/darling/bin/darlingserver || \
         echo "Avertissement : impossible d'appliquer le correctif d'horloge à darlingserver." >&2
 else
     echo "Note : Darling n'a pas été détecté dans /opt/darling ; le correctif d'horloge sera à appliquer manuellement." >&2
+fi
+
+if [ -d /opt/darling/libexec/darling/System/Library/Frameworks/SystemConfiguration.framework ]; then
+    python3 /usr/lib/darling-compat/apply-sc-compat.py \
+        --wrapper /usr/lib/darling-compat/SystemConfiguration.compat.dylib || \
+        echo "Avertissement : impossible d'appliquer le correctif SystemConfiguration." >&2
+else
+    echo "Note : rootfs Darling introuvable ; le correctif SystemConfiguration sera à appliquer manuellement." >&2
+fi
+
+if pgrep -x darlingserver >/dev/null 2>&1; then
+    echo "Info : redémarrez Darling (darling shutdown puis relancez l'application) pour activer les correctifs."
 fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -82,11 +106,22 @@ exit 0
 EOF
 chmod 755 "$stage/DEBIAN/postinst"
 
-compat_deb="$DIST/darling-lo-compat_${COMPAT_VERSION}-${REVISION}_all.deb"
+cat > "$stage/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] && [ -d /opt/darling/libexec/darling/System/Library/Frameworks/SystemConfiguration.framework ]; then
+    python3 /usr/lib/darling-compat/apply-sc-compat.py --restore || true
+fi
+exit 0
+EOF
+chmod 755 "$stage/DEBIAN/prerm"
+
+compat_deb="$DIST/darling-compat_${COMPAT_VERSION}-${COMPAT_REVISION}_all.deb"
 dpkg-deb --root-owner-group -Zxz -z6 --build "$stage" "$compat_deb"
 echo "Paquet construit : $compat_deb"
 
-# 3. Paquet libreoffice-darling-app (application macOS pré-extraite).
+# 3. Paquet libreoffice-darling-app (application macOS pré-extraite, optionnel).
 if [ "${SKIP_APP:-0}" = "1" ]; then
     echo "SKIP_APP=1 : paquet libreoffice-darling-app ignoré."
     exit 0
@@ -117,11 +152,11 @@ done
 
 cat > "$stage_app/DEBIAN/control" <<EOF
 Package: libreoffice-darling-app
-Version: ${LO_VERSION}-${REVISION}
+Version: ${LO_VERSION}-${APP_REVISION}
 Section: office
 Priority: optional
 Architecture: amd64
-Depends: darling-lo-compat (>= ${COMPAT_VERSION}-${REVISION})
+Depends: darling-compat (>= ${COMPAT_VERSION}-${COMPAT_REVISION})
 Maintainer: ${MAINTAINER}
 Installed-Size: $(du -sk --exclude=DEBIAN "$stage_app" | cut -f1)
 Description: LibreOffice 26.2 pour macOS, prêt à être lancé sous Darling
@@ -157,6 +192,6 @@ exit 0
 EOF
 chmod 755 "$stage_app/DEBIAN/prerm"
 
-app_deb="$DIST/libreoffice-darling-app_${LO_VERSION}-${REVISION}_amd64.deb"
+app_deb="$DIST/libreoffice-darling-app_${LO_VERSION}-${APP_REVISION}_amd64.deb"
 dpkg-deb --root-owner-group -Zxz -z6 --build "$stage_app" "$app_deb"
 echo "Paquet construit : $app_deb"
